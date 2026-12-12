@@ -4176,8 +4176,10 @@ app.put(`${INTEGRATION_PATH}/active-job`, (c) =>
 
 app.get(`${INTEGRATION_PATH}/tokens`, (c) =>
   integrationRoute(c, async () => {
-    const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
-    rateLimit(`token:${auth.tokenId}`, 60, 60_000);
+    // Called by the knomad SPA (Settings → Connected apps) with a session JWT,
+    // not by a device with an integration token.
+    const userId = await requireUser(c.req.header("authorization"));
+    rateLimit(`ip:${integrationClientIp(c)}`, 60, 60_000);
     const result = await pool.query(
       `select t.id, t.token_last4, t.device_name, t.scopes, t.created_at, t.last_used_at, t.last_used_ip,
               c.name as client_name
@@ -4185,7 +4187,7 @@ app.get(`${INTEGRATION_PATH}/tokens`, (c) =>
          left join public.integration_clients c on c.id = t.client_id
         where t.user_id = $1 and t.revoked_at is null
         order by t.created_at desc`,
-      [auth.userId],
+      [userId],
     );
     return c.json({
       tokens: result.rows.map((row: any) => ({
@@ -4203,13 +4205,14 @@ app.get(`${INTEGRATION_PATH}/tokens`, (c) =>
 
 app.delete(`${INTEGRATION_PATH}/tokens/:id`, (c) =>
   integrationRoute(c, async () => {
-    const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
-    rateLimit(`token:${auth.tokenId}`, 60, 60_000);
+    // Revoked from the app (Settings → Connected apps) with a session JWT.
+    const userId = await requireUser(c.req.header("authorization"));
+    rateLimit(`ip:${integrationClientIp(c)}`, 60, 60_000);
     const result = await pool.query(
       `update public.integration_tokens set revoked_at = now()
        where id = $1 and user_id = $2 and revoked_at is null
        returning id`,
-      [c.req.param("id"), auth.userId],
+      [c.req.param("id"), userId],
     );
     if (!result.rowCount) throw new HttpError(404, "No such token");
     logIntegrationToken(c.req.param("id"), "revoked");
@@ -4362,7 +4365,7 @@ app.post(`${INTEGRATION_PATH}/device/approve`, (c) =>
       `update public.integration_device_codes
          set status = 'approved', user_id = $2, approved_at = now()
        where user_code = $1 and status = 'pending' and expires_at > $3
-       returning id`,
+       returning device_code_hash`,
       [userCode, userId, now],
     );
     if (!result.rowCount) throw new HttpError(404, "That code is unknown or expired");
@@ -4383,7 +4386,7 @@ app.post(`${INTEGRATION_PATH}/device/deny`, (c) =>
       `update public.integration_device_codes
          set status = 'denied'
        where user_code = $1 and status = 'pending' and expires_at > $2
-       returning id`,
+       returning device_code_hash`,
       [userCode, now],
     );
     if (!result.rowCount) throw new HttpError(404, "That code is unknown or expired");

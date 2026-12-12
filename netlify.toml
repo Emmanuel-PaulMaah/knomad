@@ -15,6 +15,19 @@
   # Vite 7 needs Node 20.19+ or 22.12+.
   NODE_VERSION = "22"
 
+# Phrase Call desktop and the knomad MCP server are configured with the public
+# app origin. The integration API runs on the Neon Function, not on Netlify, so
+# proxy /api/integrations/* there. Without this, the SPA fallback below returns
+# index.html for API calls ("no integration API ... response was an HTML page").
+#
+# Keep the target in sync with VITE_NEON_SYNC_URL (the deployed knomadsync
+# Function). If the Neon branch is recreated, update this host.
+[[redirects]]
+  from = "/api/integrations/*"
+  to = "https://br-round-sun-bd7b07om-knomadsync.compute.c-8.us-east-2.aws.neon.tech/api/integrations/:splat"
+  status = 200
+  force = true
+
 # Single-page app fallback. Netlify serves real files first, so hashed assets
 # and index.html are unaffected; this only catches unknown paths.
 [[redirects]]
