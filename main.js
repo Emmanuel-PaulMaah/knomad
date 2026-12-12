@@ -1414,6 +1414,9 @@ const PAGE_TITLES = {
 
 let currentPage = 'dashboard';
 let applicationReturnPage = 'dashboard';
+// The device-link code is read before initPush() strips query params off the
+// URL (it does that for notification deep links), so keep it for the page.
+let pendingConnectCode = '';
 
 function showPage(page) {
   const target = PAGE_TITLES[page] ? page : 'dashboard';
@@ -7780,7 +7783,7 @@ const INTEGRATION_SCOPES = [
 
 function renderConnectPage() {
   const params = new URLSearchParams(location.search);
-  const code = params.get("code") || "";
+  const code = params.get("code") || pendingConnectCode || "";
   const signedOut = $("#connectSignedOut");
   const noCode = $("#connectNoCode");
   const approval = $("#connectApproval");
@@ -12590,6 +12593,14 @@ function bindEvents() {
 // ---------------------------------------------------------------- Init
 
 function init() {
+  // Capture the device-link code before initPush() clears the query string.
+  const bootParams = new URLSearchParams(location.search);
+  pendingConnectCode = bootParams.get("code") || "";
+  const wantsConnect =
+    Boolean(pendingConnectCode) ||
+    Boolean(bootParams.get("connect")) ||
+    location.pathname.replace(/\/+$/, "").toLowerCase() === "/connect";
+
   applyProfileToForm();
   bindEvents();
   showPage('dashboard');
@@ -12600,11 +12611,17 @@ function init() {
   const bootError = document.getElementById('appBootError');
   if (bootError) bootError.hidden = true;
 
-  const urlParams = new URLSearchParams(location.search);
-  if (urlParams.get("code") || urlParams.get("connect")) {
-    // Opened from Phrase Call's device-link flow: wait for the session to
-    // settle, then show the Connect Phrase Call approval page.
-    restoreCloudSession().then(() => showPage("connect"));
+  if (wantsConnect) {
+    // Opened from Phrase Call's device-link flow: show the approval page right
+    // away, then fill it in once the session is known.
+    showPage("connect");
+    restoreCloudSession()
+      .then(() => {
+        if (currentPage === "connect") renderConnectPage();
+      })
+      .catch(() => {
+        if (currentPage === "connect") renderConnectPage();
+      });
   } else {
     restoreCloudSession();
   }
