@@ -18,6 +18,95 @@ It works entirely offline on `localStorage`, and optionally syncs your profile, 
 | **Realtime** | Live SQL subscription on the signed-in user's rows; the browser pulls or applies changes immediately |
 | **Function Trigger** | `knomad-push-tick` POSTs to `/push/run` every minute so reminders, due tasks, CRM follow-ups, and project targets are sent with no tab open |
 
+## Integrations: Phrase Call & MCP
+
+A small read-mostly integration API lives under `/api/integrations` on the
+knomadsync Function. It is used by the Phrase Call desktop assistant and by
+the knomad MCP server, and it is behind the `KNOMAD_INTEGRATIONS_ENABLED`
+flag — when the flag is not `"1"`, every integration route returns 404.
+
+Add to `.env.local`:
+
+```
+KNOMAD_INTEGRATIONS_ENABLED=1
+KNOMAD_APP_URL=https://knomad.netlify.app
+```
+
+### Authentication: device-link flow
+
+The user is already signed into knomad in the browser; Phrase Call never sees
+a password.
+
+1. `POST /api/integrations/device/start` — `{ clientId, clientVersion, deviceName }`
+   → `{ deviceCode, userCode, verificationUri, expiresIn: 300, interval: 5 }`.
+   The device code and its sha256 hash are never logged.
+2. The desktop app opens `verificationUri?code=<userCode>` in the system
+   browser (`/connect` page, requires a signed-in knomad session). The user
+   clicks Approve or Deny.
+3. `POST /api/integrations/device/poll` — `{ deviceCode }` →
+   `{ status: "pending" }` until approved, then once:
+   `{ status: "approved", token: "knm_pc_...", user: { id, name, email },
+   scopes }`. The token is returned exactly once.
+4. Rate limits: 60 requests/minute/token, 10/minute/IP for device start.
+
+Token rule: only `sha256(token)` is stored; server logs record token id and
+status only, never the raw token, resume text, or job descriptions. Revoking
+a token in **Settings → Connected apps** sets `revoked_at` and it 401s
+immediately.
+
+### Endpoints (all require `Authorization: Bearer knm_pc_...`)
+
+| Endpoint | Returns |
+|---|---|
+| `GET /me` | `{ user: { id, name, email }, scopes, activeJobId }` |
+| `GET /jobs?status=&q=&limit=` | the user's jobs, newest first (limit 50, max 100) |
+| `GET /jobs/:id` | full job; 404 unless it belongs to the user |
+| `GET /resumes` | `{ resumes: [{ id, title, isPrimary, updatedAt }] }` |
+| `GET /resumes/:id` | `{ resume: { id, title, isPrimary, updatedAt, text, structured, highlights } }` |
+| `GET /context?jobId=` | one-shot brief: job + primary resume + profile + interview (< 40 KB, target < 400 ms) |
+| `PUT /active-job` | `{ activeJobId }` — pins a job for the user |
+| `GET /api/integrations/tokens` (knomad session JWT) | active tokens with created/last-used |
+| `DELETE /api/integrations/tokens/:id` (knomad session JWT) | revokes a token |
+
+Jobs and resumes are mapped from knomad's existing shapes — applications are
+`knomad_docs` rows (`kind = 'application'`), resume text is the extracted
+profile text, and archived originals live in the private `resumes` bucket — so
+nothing in the source schema changed. This is additive: no existing route,
+table, or auth flow was modified.
+
+### Acceptance checks
+
+The Function's env is declared in `neon.ts` (Neon only injects declared
+variables), so `KNOMAD_INTEGRATIONS_ENABLED` and `KNOMAD_APP_URL` must also be
+present there — they are declared with safe defaults (`"0"` and
+`http://localhost:8000`). Deploy the browser bundle too: the device link opens
+`KNOMAD_APP_URL/connect`, and an older bundle has no `/connect` page.
+
+Run against a real signed-in user with `KNOMAD_INTEGRATIONS_ENABLED=1`
+(two accounts prove isolation):
+
+```
+curl -s -X POST $BASE/api/integrations/device/start \
+  -H 'content-type: application/json' \
+  -d '{"clientId":"phrase-call-desktop","clientVersion":"1.0.0","deviceName":"test"}'
+# => deviceCode, userCode, verificationUri, interval
+
+curl -s -X POST $BASE/api/integrations/device/poll \
+  -d '{"deviceCode":"..."}'                       # => {"status":"pending"}
+
+# Approve with userCode in the browser at /connect?code=<userCode>, then poll:
+# => {"status":"approved","token":"knm_pc_...",...}
+
+curl -s $BASE/api/integrations/context -H "authorization: Bearer $TOKEN"
+# => job + resume + profile, < 40 KB
+
+# Isolation: account B's jobId with account A's token => 404
+# Revocation: revoke in Settings => next request => 401
+```
+
+Unit/integration coverage of token hashing and user isolation:
+`npm run test:integrations`.
+
 Sync rules:
 
 - Each save is diffed locally and sent to the Function after a short debounce.

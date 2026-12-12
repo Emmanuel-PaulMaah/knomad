@@ -5769,6 +5769,21 @@
 
             <div class="card">
               <div class="card-head">
+                <h3>Connected apps</h3>
+                <span class="label-mono" id="connectedAppsBadge">—</span>
+              </div>
+              <p style="margin: 0 0 10px; color: var(--muted); font-size: 12.5px;">
+                Desktop apps and agents linked to your knomad account — for example Phrase Call. They read your jobs, resumes, and interview prep through a scoped token. Revoking a token cuts access immediately.
+              </p>
+              <div class="modal-actions" style="justify-content: flex-start; margin-top: 8px;">
+                <button class="btn ghost" id="connectAppBtn" type="button" data-page-target="connect">Connect Phrase Call</button>
+              </div>
+              <div id="connectedAppsList" style="margin-top: 10px;"></div>
+              <p class="field-help" id="connectedAppsHelp" hidden>Integration API is not enabled on this server.</p>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
                 <h3>Your data</h3>
                 <span class="label-mono" id="dataSummary">0 applications</span>
               </div>
@@ -5791,6 +5806,57 @@
             </div>
           </div>
         </section>
+
+        <!-- Connect Phrase Call (device-link approval page) -->
+        <section class="page" id="connectPage">
+          <div class="page-head">
+            <h3>Connect Phrase Call?</h3>
+            <p class="page-desc">Phrase Call would like to read your knomad jobs, resume, and interview prep so its answers stay grounded in your applications.</p>
+          </div>
+          <div id="connectSignedOut" hidden>
+            <div class="card">
+              <p style="color: var(--muted); font-size: 13px;">Sign in to knomad to approve a device connection.</p>
+              <div class="modal-actions" style="justify-content: flex-start; margin-top: 16px;">
+                <button class="btn primary" data-page-target="settings">Go to Settings</button>
+              </div>
+            </div>
+          </div>
+          <div id="connectNoCode">
+            <div class="card">
+              <p style="color: var(--muted); font-size: 13px;">No linking code. Start device linking in Phrase Call — it shows a user code like <strong>ABCD-EFGH</strong> — then approve it here.</p>
+            </div>
+          </div>
+          <div id="connectApproval" hidden>
+            <div class="card">
+              <p style="margin: 0 0 12px; color: var(--text-2); font-size: 12.5px;">Scopes requested</p>
+              <ul style="margin: 0 0 16px; color: var(--text-2); font-size: 12.5px; padding-left: 18px;">
+                <li>context:read — read the interview brief (job, resume, interview)</li>
+                <li>jobs:read — list and open your tracked jobs</li>
+                <li>resumes:read — read your resume</li>
+                <li>context:write — (reserved) pin the active job</li>
+              </ul>
+              <div class="modal-actions" style="justify-content: flex-start; gap: 10px; margin-top: 16px;">
+                <button class="btn primary" id="connectApproveBtn">Approve</button>
+                <button class="btn ghost" id="connectDenyBtn">Deny</button>
+              </div>
+              <p id="connectMessage" style="margin-top: 10px; font-size: 12.5px;"></p>
+            </div>
+          </div>
+        </section>
+
+        <section class="page" id="connectSuccessPage">
+          <div class="page-head">
+            <h3 id="connectSuccessTitle">Phrase Call connected</h3>
+            <p class="page-desc" id="connectSuccessDesc">Phrase Call can now read your knomad jobs, resume, and interview prep. You can close this page and return to Phrase Call.</p>
+          </div>
+          <div class="card">
+            <p style="color: var(--muted); font-size: 13px;">Manage connected apps and revoke tokens in <strong>Settings → Connected apps</strong>.</p>
+            <div class="modal-actions" style="justify-content: flex-start; margin-top: 16px;">
+              <button class="btn ghost" data-page-target="dashboard">Back to dashboard</button>
+            </div>
+          </div>
+        </section>
+
         <!-- Application detail -->
         <section class="page" id="applicationPage">
           <div class="app-head">

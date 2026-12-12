@@ -38,6 +38,16 @@ export default defineConfig({
           required: "default-branch",
         },
         VAPID_SUBJECT: process.env.VAPID_SUBJECT || "mailto:hello@knomad.example",
+        // Integration API (Phrase Call desktop + MCP). Off unless enabled;
+        // KNOMAD_APP_URL is the public web app used in the device-link URL.
+        KNOMAD_INTEGRATIONS_ENABLED: {
+          value: process.env.KNOMAD_INTEGRATIONS_ENABLED || "0",
+          required: false,
+        },
+        KNOMAD_APP_URL: {
+          value: process.env.KNOMAD_APP_URL || "http://localhost:8000",
+          required: false,
+        },
       },
     },
   },

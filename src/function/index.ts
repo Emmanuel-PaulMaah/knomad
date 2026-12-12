@@ -8,43 +8,77 @@
  *   - AI Gateway  (NEON_AI_GATEWAY_*)     OpenAI-compatible chat completions
  *   - Realtime    (NEON_REALTIME_SECRET)  seals a user-scoped live query
  */
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { Pool } from "pg";
 import { attachDatabasePool, waitUntil } from "@neon/functions";
 import { parseTriggerDelivery } from "@neon/functions/triggers";
-import {
-  pushConfigured,
-  vapidPublicKey,
-  sendWebPush,
-  formatWhen,
-  type PushSubscriptionRecord,
-  type PushMessage,
-} from "./push";
+import { pushConfigured, vapidPublicKey, sendWebPush, formatWhen, type PushSubscriptionRecord, type PushMessage } from "./push.ts";
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import {
+  S3Client,
+  PutObjectCommand,
+  GetObjectCommand,
+  ListObjectsV2Command,
+} from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { createRealtime, rawSql } from "@neon/realtime/server";
+import JSZip from "jszip";
 
 const app = new Hono();
 
-app.use(
-  "*",
-  cors({
-    // Bearer tokens, not cookies: reflect the caller's origin. Auth still gates every route.
+// API responses are JSON or a presigned URL; never let a browser sniff them.
+// Integration routes are excluded below: they are plain HTTPS JSON for a
+// desktop main process and an MCP server, and must not get
+// Access-Control-Allow-Origin headers.
+app.use("*", async (c, next) => {
+  if (c.req.path.startsWith(INTEGRATION_PATH)) {
+    await next();
+    return;
+  }
+  return cors({
     origin: (origin) => origin || "*",
     allowHeaders: ["Authorization", "Content-Type"],
     allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     maxAge: 86400,
-  }),
-);
+  })(c, next);
+});
 
-// API responses are JSON or a presigned URL; never let a browser sniff them.
 app.use("*", async (c, next) => {
   await next();
   c.header("X-Content-Type-Options", "nosniff");
   c.header("Cache-Control", "no-store");
+});
+
+// Integration routes are plain HTTPS JSON for a desktop main process and an
+// MCP server. The whole feature can be switched off with
+// KNOMAD_INTEGRATIONS_ENABLED, in which case every integration route returns 404.
+const INTEGRATION_PATH = "/api/integrations";
+const INTEGRATIONS_ENABLED =
+  (process.env.KNOMAD_INTEGRATIONS_ENABLED || "").toLowerCase() === "1" ||
+  (process.env.KNOMAD_INTEGRATIONS_ENABLED || "").toLowerCase() === "true" ||
+  (process.env.KNOMAD_INTEGRATIONS_ENABLED || "").toLowerCase() === "on";
+const APP_URL = process.env.KNOMAD_APP_URL || "http://localhost:8000";
+
+app.use(`${INTEGRATION_PATH}/*`, async (c, next) => {
+  if (!INTEGRATIONS_ENABLED) {
+    return c.json({ error: { code: "not_found", message: "Not found" } }, 404);
+  }
+  // Browser callers (the knomad SPA at /connect and Settings) send an Origin
+  // header: reflect it so same-site fetch works. The desktop main process and
+  // the MCP server send no Origin: no Access-Control-Allow-Origin header is
+  // added for them, never `*`.
+  const origin = c.req.header("origin");
+  if (origin) {
+    return cors({
+      origin,
+      allowHeaders: ["Authorization", "Content-Type"],
+      allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+      maxAge: 86400,
+    })(c, next);
+  }
+  await next();
 });
 
 // ---------------------------------------------------------------- database
@@ -3466,6 +3500,897 @@ app.get("/resume/url", async (c) => {
   const url = await signedResumeUrl(key, name, resumeTypeFor(name) || "application/octet-stream");
   return c.json({ key, url });
 });
+
+// ---------------------------------------------------------------- integrations
+//
+// Read-mostly HTTP API for the Phrase Call desktop assistant and the knomad
+// MCP server. Every endpoint lives under /api/integrations and is gated by the
+// KNOMAD_INTEGRATIONS_ENABLED env flag (404 when off). Data routes prove the
+// caller with a `knm_pc_` token issued through the device-link flow; the raw
+// token is never stored or logged — only its sha256 hash, plus token id and
+// status on each verification.
+
+const TOKEN_PREFIX = "knm_pc_";
+const DEVICE_CODE_BYTES = 32;
+const TOKEN_BYTES = 32;
+const DEVICE_TTL_SECONDS = 300;
+const POLL_INTERVAL_SECONDS = 5;
+const MAX_DESCRIPTION_CHARS = 12_000;
+const MAX_RESUME_TEXT_CHARS = 12_000;
+
+type IntegrationAuth = {
+  tokenId: string;
+  tokenLast4: string;
+  clientId: string;
+  userId: string;
+  scopes: string[];
+};
+
+const rateHits = new Map<string, number[]>();
+
+function rateLimit(key: string, max: number, windowMs: number): void {
+  const now = Date.now();
+  const recent = (rateHits.get(key) || []).filter((at) => now - at < windowMs);
+  if (recent.length >= max) {
+    throw new HttpError(429, "Too many requests. Try again in a little while.");
+  }
+  recent.push(now);
+  rateHits.set(key, recent);
+  if (rateHits.size > 2000) {
+    for (const [entry, hits] of rateHits) {
+      if (!hits.some((at) => now - at < windowMs)) rateHits.delete(entry);
+    }
+  }
+}
+
+function integrationClientIp(c: any): string {
+  const forwarded = c.req.header("x-forwarded-for");
+  if (forwarded) return forwarded.split(",")[0].trim() || "unknown";
+  return c.req.header("cf-connecting-ip") || "unknown";
+}
+
+function integrationSha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function integrationRandomBase64url(bytes: number): string {
+  return randomBytes(bytes).toString("base64url");
+}
+
+const USER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+function makeUserCode(): string {
+  let code = "";
+  for (let i = 0; i < 8; i += 1) {
+    code += USER_CODE_ALPHABET[randomBytes(1)[0] % USER_CODE_ALPHABET.length];
+  }
+  return code.slice(0, 4) + "-" + code.slice(4);
+}
+
+// Token audit: token id and status only. Never the raw token, never resume
+// text, never job descriptions.
+function logIntegrationToken(tokenId: string | null, status: string): void {
+  console.log(`knomad integration token id=${tokenId ?? "-"} status=${status}`);
+}
+
+function integrationErrorCode(status: number): string {
+  if (status === 400) return "invalid_request";
+  if (status === 401) return "unauthorized";
+  if (status === 403) return "forbidden";
+  if (status === 404) return "not_found";
+  if (status === 429) return "rate_limited";
+  return "internal";
+}
+
+/**
+ * Wraps an integration route handler so every error comes back as
+ * { error: { code, message } }.
+ */
+async function integrationRoute(c: any, handler: () => Promise<unknown>): Promise<unknown> {
+  try {
+    return await handler();
+  } catch (err) {
+    if (err instanceof HttpError) {
+      return c.json(
+        { error: { code: integrationErrorCode(err.status), message: err.message } },
+        err.status,
+      );
+    }
+    console.error("knomad integration error", err);
+    return c.json({ error: { code: "internal", message: "Internal error" } }, 500);
+  }
+}
+
+/**
+ * Shared bearer-token verification used by every integration data route.
+ * Derives the user from the token (never from the request), attaches
+ * { userId, scopes } to the call, and records last_used_at / last_used_ip.
+ */
+async function verifyIntegrationToken(c: any, authorization: string | undefined): Promise<IntegrationAuth> {
+  const token = (authorization || "").replace(/^Bearer\s+/i, "").trim();
+  if (!token) {
+    logIntegrationToken(null, "missing");
+    throw new HttpError(401, "Missing bearer token");
+  }
+  if (!token.startsWith(TOKEN_PREFIX)) {
+    logIntegrationToken(null, "unknown");
+    throw new HttpError(401, "Token is missing or revoked.");
+  }
+  const tokenHash = integrationSha256(token);
+  const row = await pool.query(
+    `select id, token_last4, client_id, user_id, scopes, revoked_at
+       from public.integration_tokens
+      where token_hash = $1 and revoked_at is null`,
+    [tokenHash],
+  );
+  if (!row.rowCount) {
+    logIntegrationToken(null, "unknown");
+    throw new HttpError(401, "Token is missing or revoked.");
+  }
+  const record = row.rows[0] as {
+    id: string;
+    token_last4: string;
+    client_id: string;
+    user_id: string;
+    scopes: unknown;
+    revoked_at: Date | null;
+  };
+  if (record.revoked_at) {
+    logIntegrationToken(record.id, "revoked");
+    throw new HttpError(401, "Token is missing or revoked.");
+  }
+  const client = await pool.query(`select id, name, scopes from public.integration_clients where id = $1`, [
+    record.client_id,
+  ]);
+  if (!client.rowCount) {
+    logIntegrationToken(record.id, "disallowed_client");
+    throw new HttpError(401, "This client is no longer allowed.");
+  }
+  const clientScopes: string[] = Array.isArray(client.rows[0].scopes) ? client.rows[0].scopes : [];
+  const tokenScopes: string[] = Array.isArray(record.scopes) ? record.scopes : [];
+  const scopes = tokenScopes.filter((scope) => clientScopes.includes(scope));
+  await pool.query(
+    `update public.integration_tokens
+       set last_used_at = now(), last_used_ip = $2
+     where id = $1`,
+    [record.id, integrationClientIp(c)],
+  );
+  logIntegrationToken(record.id, "ok");
+  return {
+    tokenId: record.id,
+    tokenLast4: record.token_last4,
+    clientId: record.client_id,
+    userId: record.user_id,
+    scopes,
+  };
+}
+
+// ---------------------------------------------------------------- jobs (mapped from knomad_docs)
+
+function mapJob(row: any): any {
+  const payload = row.payload && typeof row.payload === "object" ? row.payload : {};
+  return {
+    id: typeof payload.id === "string" && payload.id ? payload.id : row.doc_id,
+    title: cleanText(payload.position, 240),
+    company: cleanText(payload.company, 240),
+    location: "",
+    workplace: "",
+    employmentType: "",
+    seniority: "",
+    status: typeof payload.status === "string" ? payload.status : "",
+    stage: typeof payload.stage === "string" ? payload.stage : "",
+    url: safeJobUrl(payload.url),
+    postedAt: payload.dateApplied ? iso(payload.dateApplied) : null,
+    description: cleanText(payload.jobDescription, 60_000),
+    requirements: [],
+    responsibilities: [],
+    skills: [],
+    salary: null,
+    notes: cleanText(payload.notes, 4000),
+    updatedAt: row.server_updated_at ? new Date(row.server_updated_at).toISOString() : null,
+  };
+}
+
+async function findJob(userId: string, jobId: string): Promise<any | null> {
+  const result = await pool.query(
+    `select doc_id, payload, server_updated_at
+       from public.knomad_docs
+      where user_id = $1 and kind = 'application' and doc_id = $2 and deleted_at is null`,
+    [userId, jobId],
+  );
+  return result.rows[0] || null;
+}
+
+async function findNearestInterviewJob(userId: string): Promise<any | null> {
+  const result = await pool.query(
+    `select doc_id, payload, server_updated_at
+       from public.knomad_docs
+      where user_id = $1 and kind = 'application' and deleted_at is null
+      order by server_updated_at desc
+      limit 200`,
+    [userId],
+  );
+  let best: any = null;
+  let bestAt: Date | null = null;
+  const now = new Date();
+  for (const row of result.rows) {
+    const events = Array.isArray(row.payload?.events) ? row.payload.events : [];
+    for (const event of events) {
+      if (!event || event.kind !== "interview" || typeof event.at !== "string") continue;
+      const at = new Date(event.at);
+      if (!Number.isFinite(at.getTime()) || at <= now) continue;
+      if (!bestAt || at.getTime() < bestAt.getTime()) {
+        best = row;
+        bestAt = at;
+      }
+    }
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------- resumes (profile text + archived originals)
+
+async function loadProfileRow(userId: string): Promise<any | null> {
+  const result = await pool.query(
+    `select payload, server_updated_at
+       from public.knomad_docs
+      where user_id = $1 and kind = 'profile' and doc_id = 'me' and deleted_at is null`,
+    [userId],
+  );
+  return result.rows[0] || null;
+}
+
+async function listArchivedResumes(userId: string): Promise<Array<{ id: string; title: string; updatedAt: string | null }>> {
+  if (!process.env.AWS_ENDPOINT_URL_S3 || !process.env.AWS_ACCESS_KEY_ID) return [];
+  try {
+    const response = await s3.send(
+      new ListObjectsV2Command({ Bucket: BUCKET, Prefix: `users/${userId}/resumes/`, MaxKeys: 100 }),
+    );
+    const objects = response.Contents || [];
+    return objects
+      .filter((object) => object.Key)
+      .map((object) => {
+        const key = String(object.Key);
+        return {
+          id: key,
+          title: key.split("/").pop() || key,
+          updatedAt: object.LastModified ? new Date(object.LastModified).toISOString() : null,
+        };
+      });
+  } catch (err) {
+    console.warn("knomad integration resume list failed", err);
+    return [];
+  }
+}
+
+const SUMMARY_HEADINGS = ["summary", "professional summary", "career summary", "executive summary", "profile", "professional profile", "about", "about me", "objective", "career objective"];
+const SKILLS_HEADINGS = ["skills", "technical skills", "competencies", "tech stack"];
+const EXPERIENCE_HEADINGS = ["experience", "work experience", "professional experience", "relevant experience", "employment", "employment history", "work history"];
+const EDUCATION_HEADINGS = ["education", "academic background", "qualifications"];
+const DATE_RANGE = /(\d{4})\s*([–\-—])\s*(present|\d{4})/i;
+const YEAR_ONLY = /\b(19|20)\d{2}\b/;
+const BULLET_LINE = /^[-•*–—]\s*/;
+const NUMBERED_LINE = /^\d+\.\s/;
+
+function splitResumeSections(text: string): Array<{ heading: string; lines: string[] }> {
+  const lines = text.split(/\n+/).map((line) => line.trim()).filter(Boolean);
+  const sections: Array<{ heading: string; lines: string[] }> = [];
+  let current: { heading: string; lines: string[] } | null = null;
+  for (const line of lines) {
+    const lower = line.toLowerCase();
+    if (SUMMARY_HEADINGS.concat(SKILLS_HEADINGS, EXPERIENCE_HEADINGS, EDUCATION_HEADINGS).includes(lower) || lower.endsWith(":")) {
+      if (current) sections.push(current);
+      current = { heading: lower.replace(/:$/, ""), lines: [] };
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  if (current) sections.push(current);
+  return sections;
+}
+
+function parseResumeStructure(text: string): {
+  summary: string;
+  skills: string[];
+  experience: Array<{ company: string; title: string; start: string | null; end: string | null; highlights: string[] }>;
+  education: Array<{ school: string; degree: string; year: number | null }>;
+  highlights: string[];
+} {
+  const sections = splitResumeSections(text || "");
+  const findSection = (heads: string[]) => sections.find((section) => heads.includes(section.heading));
+  const summarySection = findSection(SUMMARY_HEADINGS);
+  const skillsSection = findSection(SKILLS_HEADINGS);
+  const experienceSection = findSection(EXPERIENCE_HEADINGS);
+  const educationSection = findSection(EDUCATION_HEADINGS);
+
+  const summary = cleanText((summarySection?.lines.join(" ") || ""), 3000);
+  const skills = (skillsSection?.lines.join(" ") || "")
+    .split(/[,•\-–—;]/)
+    .map((skill) => cleanText(skill, 80))
+    .filter(Boolean)
+    .slice(0, 50);
+
+  const experience: Array<{ company: string; title: string; start: string | null; end: string | null; highlights: string[] }> = [];
+  const highlights: string[] = [];
+  const pushEntry = (entry: { company: string; title: string; start: string | null; end: string | null; highlights: string[] } | null) => {
+    if (entry && (entry.company || entry.title)) experience.push(entry);
+  };
+
+  for (const section of [experienceSection]) {
+    if (!section) continue;
+    let current: { company: string; title: string; start: string | null; end: string | null; highlights: string[] } | null = null;
+    for (const line of section.lines) {
+      const range = line.match(DATE_RANGE);
+      if (range) {
+        pushEntry(current);
+        const rest = line.replace(range[0], "").replace(/[,|•\-–—]\s*$/, "").trim();
+        const parts = rest.split(/[,|•\-–—]/).map((part) => part.trim()).filter(Boolean);
+        current = {
+          company: parts[0] || "",
+          title: parts[1] || "",
+          start: range[1],
+          end: range[3].toLowerCase() === "present" ? null : range[3],
+          highlights: [],
+        };
+      } else if (BULLET_LINE.test(line) || NUMBERED_LINE.test(line)) {
+        const item = cleanText(line.replace(BULLET_LINE, "").replace(NUMBERED_LINE, ""), 240);
+        if (item) highlights.push(item);
+        if (current) current.highlights.push(item);
+      } else if (current && !current.company) {
+        current.company = cleanText(line, 160);
+      } else if (current && !current.title) {
+        current.title = cleanText(line, 160);
+      }
+    }
+    pushEntry(current);
+  }
+
+  const education: Array<{ school: string; degree: string; year: number | null }> = [];
+  if (educationSection) {
+    for (const line of educationSection.lines) {
+      const yearMatch = line.match(YEAR_ONLY);
+      education.push({
+        school: cleanText(line.replace(YEAR_ONLY, "").replace(/[,|•\-–—]\s*$/, "").trim(), 160),
+        degree: "",
+        year: yearMatch ? Number(yearMatch[0]) : null,
+      });
+    }
+  }
+
+  return {
+    summary,
+    skills,
+    experience: experience.slice(0, 30),
+    education: education.slice(0, 30),
+    highlights: highlights.slice(0, 20),
+  };
+}
+
+async function extractResumeText(bytes: Buffer, extension: string): Promise<string> {
+  const ext = (extension || "").toLowerCase();
+  if (ext === "txt" || ext === "md") return bytes.toString("utf8");
+  if (ext === "docx") {
+    try {
+      const zip = await JSZip.loadAsync(bytes);
+      const xmlFile = zip.file("word/document.xml");
+      if (!xmlFile) return "";
+      const content = await xmlFile.async("string");
+      const parts: string[] = [];
+      for (const match of content.matchAll(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g)) {
+        parts.push(match[1]);
+      }
+      return parts.join(" ").replace(/\s+/g, " ").trim();
+    } catch (err) {
+      console.warn("knomad integration docx extraction failed", err);
+      return "";
+    }
+  }
+  // PDF originals are archived for the record; text extraction needs a worker
+  // thread this runtime may not provide. The profile's extracted resume text
+  // (parsed in the browser at upload time) remains the readable copy.
+  return "";
+}
+
+async function buildResumeObject(userId: string, id: string, title: string, isPrimary: boolean, updatedAt: string | null, text: string): Promise<any> {
+  const structured = parseResumeStructure(text);
+  return {
+    id,
+    title,
+    isPrimary,
+    updatedAt,
+    text: text.slice(0, MAX_RESUME_TEXT_CHARS),
+    structured,
+    highlights: structured.highlights,
+  };
+}
+
+async function getResume(userId: string, id: string): Promise<any | null> {
+  const profile = await loadProfileRow(userId);
+  const payload = profile && typeof profile.payload === "object" ? profile.payload : {};
+  const resumeText = typeof payload.resumeText === "string" ? payload.resumeText : "";
+  const resumeFileName = typeof payload.resumeFileName === "string" ? payload.resumeFileName : "";
+  const resumeFileKey = typeof payload.resumeFileKey === "string" ? payload.resumeFileKey : "";
+  const profileUpdatedAt = profile?.server_updated_at ? new Date(profile.server_updated_at).toISOString() : null;
+
+  if (id === "profile") {
+    if (!resumeText) return null;
+    return buildResumeObject(userId, "profile", resumeFileName || "Resume", true, profileUpdatedAt, resumeText);
+  }
+  if (!id.startsWith(`users/${userId}/resumes/`)) return null;
+  if (!process.env.AWS_ENDPOINT_URL_S3 || !process.env.AWS_ACCESS_KEY_ID) return null;
+  try {
+    const response = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: id }));
+    const bytes = Buffer.from(await response.Body.transformToByteArray());
+    const dot = id.lastIndexOf(".");
+    const extension = dot >= 0 ? id.slice(dot + 1) : "";
+    const text = await extractResumeText(bytes, extension);
+    const title = id.split("/").pop() || id;
+    return buildResumeObject(userId, id, title, id === resumeFileKey, null, text);
+  } catch (err) {
+    console.warn("knomad integration resume get failed", err);
+    return null;
+  }
+}
+
+async function getPrimaryResume(userId: string): Promise<any | null> {
+  const profile = await loadProfileRow(userId);
+  const payload = profile && typeof profile.payload === "object" ? profile.payload : {};
+  const resumeText = typeof payload.resumeText === "string" ? payload.resumeText : "";
+  const resumeFileName = typeof payload.resumeFileName === "string" ? payload.resumeFileName : "";
+  const resumeFileKey = typeof payload.resumeFileKey === "string" ? payload.resumeFileKey : "";
+  const profileUpdatedAt = profile?.server_updated_at ? new Date(profile.server_updated_at).toISOString() : null;
+  if (resumeText) {
+    return buildResumeObject(userId, "profile", resumeFileName || "Resume", true, profileUpdatedAt, resumeText);
+  }
+  const archived = await listArchivedResumes(userId);
+  if (archived.length) {
+    const entry = archived.find((archivedEntry) => archivedEntry.id === resumeFileKey) || archived[0];
+    return getResume(userId, entry.id);
+  }
+  return null;
+}
+
+async function listResumes(userId: string): Promise<any[]> {
+  const profile = await loadProfileRow(userId);
+  const payload = profile && typeof profile.payload === "object" ? profile.payload : {};
+  const resumeText = typeof payload.resumeText === "string" ? payload.resumeText : "";
+  const resumeFileName = typeof payload.resumeFileName === "string" ? payload.resumeFileName : "";
+  const resumeFileKey = typeof payload.resumeFileKey === "string" ? payload.resumeFileKey : "";
+  const profileUpdatedAt = profile?.server_updated_at ? new Date(profile.server_updated_at).toISOString() : null;
+
+  const entries: any[] = [];
+  let primaryAssigned = false;
+  if (resumeText) {
+    entries.push({ id: "profile", title: resumeFileName || "Resume", isPrimary: true, updatedAt: profileUpdatedAt });
+    primaryAssigned = true;
+  }
+  const archived = await listArchivedResumes(userId);
+  archived.forEach((entry, index) => {
+    const isPrimary = !primaryAssigned && (index === 0 || entry.id === resumeFileKey);
+    if (isPrimary) primaryAssigned = true;
+    entries.push({ ...entry, isPrimary });
+  });
+  return entries;
+}
+
+// ---------------------------------------------------------------- profile
+
+async function mapProfile(userId: string): Promise<any> {
+  const [accountResult, profileResult] = await Promise.all([
+    pool.query(`select id::text as id, name, email from neon_auth.user where id::text = $1`, [userId]),
+    loadProfileRow(userId),
+  ]);
+  const account = accountResult.rows[0] || {};
+  const payload = profileResult && typeof profileResult.payload === "object" ? profileResult.payload : {};
+  const links = payload.links && typeof payload.links === "object" ? payload.links : {};
+  return {
+    id: account.id || userId,
+    name: cleanText(typeof payload.name === "string" ? payload.name : (account.name || ""), 120),
+    headline: cleanText(typeof payload.headline === "string" ? payload.headline : "", 200),
+    location: cleanText(typeof payload.location === "string" ? payload.location : "", 120),
+    links: {
+      linkedin: String(links.linkedin || ""),
+      github: String(links.github || ""),
+      site: String(links.website || ""),
+    },
+  };
+}
+
+const INTERVIEW_QUESTION = /^\s*\d+\.\s+(.+)$/;
+
+function mapInterview(payload: any): any | null {
+  const events = Array.isArray(payload?.events) ? payload.events : [];
+  const now = new Date();
+  const upcoming = events
+    .filter((event: any) => event && event.kind === "interview" && typeof event.at === "string")
+    .map((event: any) => ({ ...event, at: new Date(event.at) }))
+    .filter((event: any) => Number.isFinite(event.at.getTime()) && event.at > now)
+    .sort((a: any, b: any) => a.at.getTime() - b.at.getTime());
+  const event = upcoming[0];
+  if (!event) return null;
+  const prepNotes = typeof payload.interviewPrep === "string" ? payload.interviewPrep : "";
+  return {
+    stage: typeof payload.stage === "string" ? payload.stage : "",
+    scheduledAt: new Date(event.at).toISOString(),
+    format: "",
+    interviewer: "",
+    questions: parseInterviewQuestions(prepNotes),
+    prepNotes: cleanText(prepNotes, 4000),
+  };
+}
+
+function parseInterviewQuestions(prepNotes: string): string[] {
+  const questions: string[] = [];
+  const lines = String(prepNotes || "").split(/\n+/);
+  let inQuestions = false;
+  for (const line of lines) {
+    const lower = line.toLowerCase();
+    if (lower.includes("likely questions") || lower.includes("interview questions")) {
+      inQuestions = true;
+      continue;
+    }
+    if (inQuestions) {
+      const match = line.match(INTERVIEW_QUESTION);
+      if (match) {
+        questions.push(cleanText(match[1], 200));
+        if (questions.length >= 8) break;
+      }
+    }
+  }
+  return questions;
+}
+
+// ---------------------------------------------------------------- integration routes
+
+app.get(`${INTEGRATION_PATH}/me`, (c) =>
+  integrationRoute(c, async () => {
+    const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    rateLimit(`token:${auth.tokenId}`, 60, 60_000);
+    const account = await pool.query(
+      `select id::text as id, name, email from neon_auth.user where id::text = $1`,
+      [auth.userId],
+    );
+    const active = await pool.query(
+      `select job_id from public.integration_active_jobs where user_id = $1`,
+      [auth.userId],
+    );
+    return c.json({
+      user: { id: auth.userId, name: account.rows[0]?.name || "", email: account.rows[0]?.email || "" },
+      scopes: auth.scopes,
+      activeJobId: active.rows[0]?.job_id || null,
+    });
+  }),
+);
+
+app.get(`${INTEGRATION_PATH}/jobs`, (c) =>
+  integrationRoute(c, async () => {
+    const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    rateLimit(`token:${auth.tokenId}`, 60, 60_000);
+    const status = c.req.query("status") || null;
+    const q = c.req.query("q") || null;
+    const limitParam = c.req.query("limit");
+    const limit = limitParam
+      ? intField(limitParam, "limit", 1, 100)
+      : 50;
+    let sql = `select doc_id, payload, server_updated_at
+               from public.knomad_docs
+              where user_id = $1 and kind = 'application' and deleted_at is null`;
+    const params: unknown[] = [auth.userId];
+    let param = 2;
+    if (status) {
+      sql += ` and payload->>'status' = $${param}`;
+      params.push(status);
+      param += 1;
+    }
+    if (q) {
+      sql += ` and (payload->>'position' ILIKE $${param} or payload->>'company' ILIKE $${param} or payload->>'jobDescription' ILIKE $${param})`;
+      params.push(`%${q}%`);
+      param += 1;
+    }
+    sql += ` order by server_updated_at desc limit $${param}`;
+    params.push(limit);
+    const result = await pool.query(sql, params);
+    return c.json({ jobs: result.rows.map(mapJob) });
+  }),
+);
+
+app.get(`${INTEGRATION_PATH}/jobs/:id`, (c) =>
+  integrationRoute(c, async () => {
+    const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    rateLimit(`token:${auth.tokenId}`, 60, 60_000);
+    const row = await findJob(auth.userId, c.req.param("id"));
+    if (!row) throw new HttpError(404, "Job not found");
+    return c.json({ job: mapJob(row) });
+  }),
+);
+
+app.get(`${INTEGRATION_PATH}/resumes`, (c) =>
+  integrationRoute(c, async () => {
+    const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    rateLimit(`token:${auth.tokenId}`, 60, 60_000);
+    return c.json({ resumes: await listResumes(auth.userId) });
+  }),
+);
+
+app.get(`${INTEGRATION_PATH}/resumes/:id`, (c) =>
+  integrationRoute(c, async () => {
+    const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    rateLimit(`token:${auth.tokenId}`, 60, 60_000);
+    const resume = await getResume(auth.userId, c.req.param("id"));
+    if (!resume) throw new HttpError(404, "Resume not found");
+    return c.json({ resume });
+  }),
+);
+
+app.get(`${INTEGRATION_PATH}/context`, (c) =>
+  integrationRoute(c, async () => {
+    const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    rateLimit(`token:${auth.tokenId}`, 60, 60_000);
+    const jobId = c.req.query("jobId") || null;
+    let jobRow: any = null;
+    if (jobId) {
+      jobRow = await findJob(auth.userId, jobId);
+      if (!jobRow) throw new HttpError(404, "Job not found");
+    } else {
+      const active = await pool.query(
+        `select job_id from public.integration_active_jobs where user_id = $1`,
+        [auth.userId],
+      );
+      if (active.rowCount) {
+        jobRow = await findJob(auth.userId, active.rows[0].job_id);
+      }
+      if (!jobRow) {
+        jobRow = await findNearestInterviewJob(auth.userId);
+      }
+    }
+    const generatedAt = new Date().toISOString();
+    if (!jobRow) return c.json({ generatedAt, job: null });
+    const payload = jobRow.payload && typeof jobRow.payload === "object" ? jobRow.payload : {};
+    const job = mapJob(jobRow);
+    job.description = job.description.slice(0, MAX_DESCRIPTION_CHARS);
+    const resume = await getPrimaryResume(auth.userId);
+    const profile = await mapProfile(auth.userId);
+    const interview = mapInterview(payload);
+    return c.json({ generatedAt, job, resume, profile, interview });
+  }),
+);
+
+app.put(`${INTEGRATION_PATH}/active-job`, (c) =>
+  integrationRoute(c, async () => {
+    const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    rateLimit(`token:${auth.tokenId}`, 60, 60_000);
+    const body = (await c.req.json().catch(() => ({}))) as { jobId?: unknown };
+    const jobId = cleanText(body.jobId, 200);
+    if (!jobId) throw new HttpError(400, "jobId is required");
+    const row = await findJob(auth.userId, jobId);
+    if (!row) throw new HttpError(404, "Job not found");
+    await pool.query(
+      `insert into public.integration_active_jobs (user_id, job_id, updated_at)
+       values ($1, $2, now())
+       on conflict (user_id) do update set job_id = excluded.job_id, updated_at = now()`,
+      [auth.userId, jobId],
+    );
+    return c.json({ activeJobId: jobId });
+  }),
+);
+
+app.get(`${INTEGRATION_PATH}/tokens`, (c) =>
+  integrationRoute(c, async () => {
+    const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    rateLimit(`token:${auth.tokenId}`, 60, 60_000);
+    const result = await pool.query(
+      `select t.id, t.token_last4, t.device_name, t.scopes, t.created_at, t.last_used_at, t.last_used_ip,
+              c.name as client_name
+         from public.integration_tokens t
+         left join public.integration_clients c on c.id = t.client_id
+        where t.user_id = $1 and t.revoked_at is null
+        order by t.created_at desc`,
+      [auth.userId],
+    );
+    return c.json({
+      tokens: result.rows.map((row: any) => ({
+        id: row.id,
+        last4: row.token_last4,
+        name: row.device_name || row.client_name || "Connected app",
+        createdAt: iso(row.created_at),
+        lastUsedAt: row.last_used_at ? iso(row.last_used_at) : null,
+        lastUsedIp: row.last_used_ip || "",
+        scopes: Array.isArray(row.scopes) ? row.scopes : [],
+      })),
+    });
+  }),
+);
+
+app.delete(`${INTEGRATION_PATH}/tokens/:id`, (c) =>
+  integrationRoute(c, async () => {
+    const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    rateLimit(`token:${auth.tokenId}`, 60, 60_000);
+    const result = await pool.query(
+      `update public.integration_tokens set revoked_at = now()
+       where id = $1 and user_id = $2 and revoked_at is null
+       returning id`,
+      [c.req.param("id"), auth.userId],
+    );
+    if (!result.rowCount) throw new HttpError(404, "No such token");
+    logIntegrationToken(c.req.param("id"), "revoked");
+    return c.json({ revoked: true });
+  }),
+);
+
+// ---------------------------------------------------------------- device link (public, OAuth-device style)
+
+app.post(`${INTEGRATION_PATH}/device/start`, (c) =>
+  integrationRoute(c, async () => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      clientId?: unknown;
+      clientVersion?: unknown;
+      deviceName?: unknown;
+    };
+    const clientId = cleanText(body.clientId, 100);
+    if (!clientId) throw new HttpError(400, "clientId is required");
+    const client = await pool.query(`select id, scopes from public.integration_clients where id = $1`, [clientId]);
+    if (!client.rowCount) throw new HttpError(400, "Unknown client");
+    rateLimit(`ip:${integrationClientIp(c)}`, 10, 60_000);
+
+    let deviceCode: string;
+    let userCode: string;
+    let attempts = 0;
+    for (;;) {
+      deviceCode = integrationRandomBase64url(DEVICE_CODE_BYTES);
+      userCode = makeUserCode();
+      attempts += 1;
+      try {
+        await pool.query(
+          `insert into public.integration_device_codes
+             (device_code_hash, user_code, client_id, device_name, status, expires_at)
+           values ($1, $2, $3, $4, 'pending', $5)`,
+          [
+            integrationSha256(deviceCode),
+            userCode,
+            clientId,
+            cleanText(body.deviceName, 120) || null,
+            new Date(Date.now() + DEVICE_TTL_SECONDS * 1000),
+          ],
+        );
+        break;
+      } catch (err: any) {
+        if (err?.code === "23505" && attempts < 3) continue;
+        throw err;
+      }
+    }
+    console.log(`knomad integration device code created status=pending`);
+    return c.json({
+      deviceCode,
+      userCode,
+      verificationUri: `${APP_URL}/connect`,
+      expiresIn: DEVICE_TTL_SECONDS,
+      interval: POLL_INTERVAL_SECONDS,
+    });
+  }),
+);
+
+app.post(`${INTEGRATION_PATH}/device/poll`, (c) =>
+  integrationRoute(c, async () => {
+    const body = (await c.req.json().catch(() => ({}))) as { deviceCode?: unknown };
+    const deviceCode = cleanText(body.deviceCode, 200);
+    if (!deviceCode) throw new HttpError(400, "deviceCode is required");
+    rateLimit(`device:${integrationSha256(deviceCode)}`, 60, 60_000);
+
+    const deviceCodeHash = integrationSha256(deviceCode);
+    const row = await pool.query(
+      `select * from public.integration_device_codes where device_code_hash = $1`,
+      [deviceCodeHash],
+    );
+    if (!row.rowCount) return c.json({ status: "expired" });
+    const record = row.rows[0] as {
+      status: string;
+      user_id: string | null;
+      client_id: string;
+      device_name: string | null;
+      expires_at: Date;
+      approved_at: Date | null;
+    };
+    const now = new Date();
+    if (record.status === "pending") {
+      if (record.expires_at <= now) {
+        await pool.query(
+          `update public.integration_device_codes set status = 'expired' where device_code_hash = $1`,
+          [deviceCodeHash],
+        );
+        console.log(`knomad integration device code status=expired`);
+        return c.json({ status: "expired" });
+      }
+      console.log(`knomad integration device code status=pending`);
+      return c.json({ status: "pending" });
+    }
+    if (record.status === "consumed") {
+      console.log(`knomad integration device code status=consumed`);
+      return c.json({ status: "consumed" });
+    }
+    if (record.status === "approved" && record.user_id) {
+      const client = await pool.query(`select scopes from public.integration_clients where id = $1`, [
+        record.client_id,
+      ]);
+      const scopes: string[] = Array.isArray(client.rows[0]?.scopes) ? client.rows[0].scopes : [];
+      const tokenId = randomUUID();
+      const token = TOKEN_PREFIX + integrationRandomBase64url(TOKEN_BYTES);
+      const tokenHash = integrationSha256(token);
+      const account = await pool.query(
+        `select id::text as id, name, email from neon_auth.user where id::text = $1`,
+        [record.user_id],
+      );
+      const user = account.rows[0] || {};
+      try {
+        await pool.query("begin");
+        await pool.query(
+          `insert into public.integration_tokens
+             (id, token_hash, token_last4, client_id, user_id, device_name, scopes, created_at)
+           values ($1, $2, $3, $4, $5, $6, $7, now())`,
+          [tokenId, tokenHash, token.slice(-4), record.client_id, record.user_id, record.device_name, scopes],
+        );
+        await pool.query(
+          `update public.integration_device_codes set status = 'consumed' where device_code_hash = $1`,
+          [deviceCodeHash],
+        );
+        await pool.query("commit");
+      } catch (err) {
+        await pool.query("rollback").catch(() => {});
+        throw err;
+      }
+      logIntegrationToken(tokenId, "ok");
+      return c.json({
+        status: "approved",
+        token,
+        user: { id: record.user_id, name: user.name || "", email: user.email || "" },
+        scopes,
+      });
+    }
+    console.log(`knomad integration device code status=${record.status}`);
+    return c.json({ status: record.status });
+  }),
+);
+
+app.post(`${INTEGRATION_PATH}/device/approve`, (c) =>
+  integrationRoute(c, async () => {
+    const userId = await requireUser(c.req.header("authorization"));
+    rateLimit(`ip:${integrationClientIp(c)}`, 10, 60_000);
+    const body = (await c.req.json().catch(() => ({}))) as { userCode?: unknown };
+    const userCode = cleanText(body.userCode, 16);
+    if (!userCode) throw new HttpError(400, "userCode is required");
+    const now = new Date();
+    const result = await pool.query(
+      `update public.integration_device_codes
+         set status = 'approved', user_id = $2, approved_at = now()
+       where user_code = $1 and status = 'pending' and expires_at > $3
+       returning id`,
+      [userCode, userId, now],
+    );
+    if (!result.rowCount) throw new HttpError(404, "That code is unknown or expired");
+    console.log(`knomad integration device code status=approved`);
+    return c.json({ status: "approved" });
+  }),
+);
+
+app.post(`${INTEGRATION_PATH}/device/deny`, (c) =>
+  integrationRoute(c, async () => {
+    const userId = await requireUser(c.req.header("authorization"));
+    rateLimit(`ip:${integrationClientIp(c)}`, 10, 60_000);
+    const body = (await c.req.json().catch(() => ({}))) as { userCode?: unknown };
+    const userCode = cleanText(body.userCode, 16);
+    if (!userCode) throw new HttpError(400, "userCode is required");
+    const now = new Date();
+    const result = await pool.query(
+      `update public.integration_device_codes
+         set status = 'denied'
+       where user_code = $1 and status = 'pending' and expires_at > $2
+       returning id`,
+      [userCode, now],
+    );
+    if (!result.rowCount) throw new HttpError(404, "That code is unknown or expired");
+    console.log(`knomad integration device code status=denied`);
+    return c.json({ status: "denied" });
+  }),
+);
 
 app.onError((err, c) => {
   if (err instanceof HttpError) {

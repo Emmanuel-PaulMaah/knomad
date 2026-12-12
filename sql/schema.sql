@@ -499,3 +499,60 @@ create table if not exists public.knomad_push_log (
 
 create index if not exists knomad_push_log_sent_idx
   on public.knomad_push_log (sent_at);
+
+-- ---------------------------------------------------------------------------
+-- Integrations: Phrase Call desktop app and MCP server read API.
+--
+-- Additive: new tables only. No existing table, route, or auth flow changes.
+-- The whole feature is behind KNOMAD_INTEGRATIONS_ENABLED.
+-- ---------------------------------------------------------------------------
+
+create table if not exists public.integration_clients (
+  id          text primary key,          -- 'phrase-call-desktop'
+  name        text not null,
+  scopes      text[] not null default '{}',
+  created_at  timestamptz not null default now()
+);
+
+insert into public.integration_clients (id, name, scopes)
+values ('phrase-call-desktop', 'Phrase Call desktop', '{"context:read","jobs:read","resumes:read","context:write"}')
+on conflict (id) do nothing;
+
+create table if not exists public.integration_device_codes (
+  device_code_hash text primary key,     -- sha256(deviceCode), never the raw code
+  user_code        text not null unique, -- human code, e.g. ABCD-EFGH
+  client_id        text not null,
+  device_name      text,
+  status           text not null default 'pending'
+                   check (status in ('pending', 'approved', 'denied', 'expired', 'consumed')),
+  user_id          text,                 -- set on approval; scopes the minted token
+  created_at       timestamptz not null default now(),
+  expires_at       timestamptz not null,
+  approved_at      timestamptz
+);
+
+create index if not exists integration_device_codes_user_idx
+  on public.integration_device_codes (user_id);
+
+create table if not exists public.integration_tokens (
+  id           text primary key,
+  token_hash   text not null unique,     -- sha256(token); the raw token is never stored
+  token_last4  text not null,
+  client_id    text not null,
+  user_id      text not null,            -- knomad account id (neon_auth.user)
+  device_name  text,
+  scopes       text[] not null,
+  created_at   timestamptz not null default now(),
+  last_used_at timestamptz,
+  last_used_ip text,
+  revoked_at   timestamptz
+);
+
+create index if not exists integration_tokens_user_idx
+  on public.integration_tokens (user_id);
+
+create table if not exists public.integration_active_jobs (
+  user_id     text primary key,          -- knomad account id
+  job_id      text not null,             -- knomad_docs doc_id (kind = 'application')
+  updated_at  timestamptz not null default now()
+);

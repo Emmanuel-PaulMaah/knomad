@@ -1407,7 +1407,9 @@ const PAGE_TITLES = {
   calendar: 'Calendar',
   application: 'Application',
   profile: 'Profile',
-  settings: 'Settings'
+  settings: 'Settings',
+  connect: 'Connect Phrase Call',
+  'connect-success': 'Connected'
 };
 
 let currentPage = 'dashboard';
@@ -1459,6 +1461,8 @@ function showPage(page) {
     renderProfileMode();
   }
   if (target === 'settings') renderSettings();
+  if (target === 'connect') renderConnectPage();
+  if (target === 'connect-success') renderConnectSuccessPage();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
@@ -7767,7 +7771,202 @@ function renderDailyPortalSetting() {
   }
 }
 
+const INTEGRATION_SCOPES = [
+  { id: "context:read", label: "Read the interview brief (job, resume, interview)" },
+  { id: "jobs:read", label: "List and open your tracked jobs" },
+  { id: "resumes:read", label: "Read your resume" },
+  { id: "context:write", label: "Pin the active job (reserved)" }
+];
+
+function renderConnectPage() {
+  const params = new URLSearchParams(location.search);
+  const code = params.get("code") || "";
+  const signedOut = $("#connectSignedOut");
+  const noCode = $("#connectNoCode");
+  const approval = $("#connectApproval");
+  const message = $("#connectMessage");
+  signedOut.hidden = Boolean(state.cloud.user);
+  noCode.hidden = false;
+  approval.hidden = true;
+  message.hidden = true;
+  message.textContent = "";
+
+  if (!state.cloud.user) return;
+
+  if (!code) {
+    // Desktop app lands here only after it shows a user code; without one there
+    // is nothing to approve yet.
+    return;
+  }
+
+  noCode.hidden = true;
+  approval.hidden = false;
+
+  const approveBtn = $("#connectApproveBtn");
+  const denyBtn = $("#connectDenyBtn");
+  const onApprove = async () => {
+    approveBtn.disabled = true;
+    denyBtn.disabled = true;
+    try {
+      await api("/api/integrations/device/approve", {
+        method: "POST",
+        body: { userCode: code },
+      });
+      history.replaceState(null, "", document.location.pathname);
+      showPage("connect-success");
+    } catch (err) {
+      approveBtn.disabled = false;
+      denyBtn.disabled = false;
+      message.hidden = false;
+      message.textContent =
+        err.status === 404 ? "That code is unknown or expired." : err.message || "Could not approve.";
+    }
+  };
+  const onDeny = async () => {
+    approveBtn.disabled = true;
+    denyBtn.disabled = true;
+    try {
+      await api("/api/integrations/device/deny", { method: "POST", body: { userCode: code } });
+    } catch (err) {
+      // ignore: the denial is recorded server-side either way
+    }
+    history.replaceState(null, "", document.location.pathname + "?denied=1");
+    showPage("connect-success");
+  };
+  if (approveBtn) {
+    approveBtn.onclick = null;
+    approveBtn.onclick = onApprove;
+  }
+  if (denyBtn) {
+    denyBtn.onclick = null;
+    denyBtn.onclick = onDeny;
+  }
+}
+
+function renderConnectSuccessPage() {
+  const params = new URLSearchParams(location.search);
+  const title = $("#connectSuccessTitle");
+  const desc = $("#connectSuccessDesc");
+  if (title) {
+    title.textContent = params.get("denied") === "1" ? "Connection declined" : "Phrase Call connected";
+  }
+  if (desc) {
+    desc.textContent = params.get("denied") === "1"
+      ? "You denied Phrase Call access to your knomad data. You can start linking again from Phrase Call anytime."
+      : "Phrase Call can now read your knomad jobs, resume, and interview prep. You can close this page and return to Phrase Call.";
+  }
+}
+
+async function loadConnectedApps() {
+  const list = $("#connectedAppsList");
+  const badge = $("#connectedAppsBadge");
+  const help = $("#connectedAppsHelp");
+  if (!list) return;
+  if (!state.cloud.user) {
+    if (list) list.innerHTML = "";
+    if (badge) badge.textContent = "—";
+    if (help) help.hidden = true;
+    return;
+  }
+  if (!cloudConfig.configured) {
+    list.innerHTML = "";
+    if (badge) badge.textContent = "—";
+    if (help) {
+      help.hidden = false;
+      help.textContent = "Cloud sync is not configured on this build.";
+    }
+    return;
+  }
+  list.innerHTML = '<p style="color: var(--muted); font-size: 12.5px;">Loading…</p>';
+  if (badge) badge.textContent = "—";
+  if (help) help.hidden = true;
+  try {
+    const data = await api("/api/integrations/tokens");
+    renderConnectedApps(data && data.tokens);
+  } catch (err) {
+    if (isAuthRequired(err)) {
+      handleAuthRequired();
+      return;
+    }
+    list.innerHTML = "";
+    if (help) {
+      help.hidden = err.status === 404;
+      if (err.status === 404) help.textContent = "Integration API is not enabled on this server.";
+    }
+    if (badge) badge.textContent = "—";
+    console.warn("knomad connected apps failed", err.message);
+  }
+}
+
+function renderConnectedApps(tokens) {
+  const list = $("#connectedAppsList");
+  const badge = $("#connectedAppsBadge");
+  if (!list) return;
+  const items = Array.isArray(tokens) ? tokens : [];
+  if (badge) badge.textContent = String(items.length);
+  if (!items.length) {
+    list.innerHTML = '<p style="color: var(--muted); font-size: 12.5px;">No connected apps.</p>';
+    return;
+  }
+  list.innerHTML =
+    '<ul class="connected-app-list">' +
+    items
+      .map(
+        (token) => {
+          const created = token.createdAt ? new Date(token.createdAt).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "";
+          const lastUsed = token.lastUsedAt ? new Date(token.lastUsedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "";
+          return (
+            '<li style="display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 6px 0; font-size: 12.5px; border-bottom: 1px solid var(--line);">' +
+            '<div>' +
+            '<div style="color: var(--text);">' +
+            escapeHtml(token.name) +
+            '</div>' +
+            '<div style="color: var(--muted);">knm_pc_' +
+            escapeHtml(String(token.last4 || "").slice(-4)) +
+            " · scopes: " +
+            (Array.isArray(token.scopes) ? token.scopes.join(", ") : "") +
+            "</div>" +
+            '<div style="color: var(--muted); font-size: 11.5px;">' +
+            (created ? "Added " + created : "") +
+            (lastUsed ? " · last used " + lastUsed : "") +
+            "</div>" +
+            "</div>" +
+            '<button class="btn ghost small quiet-danger" data-revoke-token="' +
+            escapeHtml(String(token.id)) +
+            '" type="button" style="font-size: 11.5px;">Revoke</button>' +
+            "</li>"
+          );
+        }
+      )
+      .join("") +
+    "</ul>";
+  list.querySelectorAll("[data-revoke-token]").forEach((button) => {
+    button.onclick = async () => {
+      const tokenId = button.getAttribute("data-revoke-token");
+      if (!tokenId) return;
+      const ok = await confirmAction({
+        title: "Revoke this connected app?",
+        message: "Phrase Call (or another device) will lose access to your knomad data immediately.",
+        confirmLabel: "Revoke",
+      });
+      if (!ok) return;
+      try {
+        await api("/api/integrations/tokens/" + encodeURIComponent(tokenId), { method: "DELETE" });
+        await loadConnectedApps();
+        toast("Access revoked");
+      } catch (err) {
+        if (isAuthRequired(err)) {
+          handleAuthRequired();
+          return;
+        }
+        toast(err.message || "Could not revoke access", "error");
+      }
+    };
+  });
+}
+
 function renderSettings() {
+  loadConnectedApps();
   renderDailyPortalSetting();
 
   const keyInput = $('#keyInput');
@@ -12401,7 +12600,14 @@ function init() {
   const bootError = document.getElementById('appBootError');
   if (bootError) bootError.hidden = true;
 
-  restoreCloudSession();
+  const urlParams = new URLSearchParams(location.search);
+  if (urlParams.get("code") || urlParams.get("connect")) {
+    // Opened from Phrase Call's device-link flow: wait for the session to
+    // settle, then show the Connect Phrase Call approval page.
+    restoreCloudSession().then(() => showPage("connect"));
+  } else {
+    restoreCloudSession();
+  }
 
   window.addEventListener('online', () => {
     if (cloudReady()) {

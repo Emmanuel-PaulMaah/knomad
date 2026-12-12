@@ -12,6 +12,7 @@
     "deploy": "neon deploy --env .env.local",
     "push:keys": "node scripts/gen-vapid.mjs",
     "test": "node --env-file=.env.local scripts/test-services.mjs",
+    "test:integrations": "node --env-file=.env.local scripts/test-integrations.mjs",
     "test:search": "node scripts/test-job-search.mjs",
     "test:daily": "node scripts/test-daily-read.mjs",
     "test:push": "node scripts/test-push.mjs"
