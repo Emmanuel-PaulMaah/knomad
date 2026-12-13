@@ -17,7 +17,9 @@ import {
   savePushSubscription,
   dropPushSubscription,
   removePushDevice,
-  sendTestPush
+  sendTestPush,
+  requestPasswordResetCloud,
+  resetPasswordCloud
 } from './sync.js';
 
 import {
@@ -342,6 +344,7 @@ const state = {
     unread: 0,
     unreadMessages: 0
   },
+  resetToken: '',
   space: {
     status: 'off',
     error: '',
@@ -846,6 +849,70 @@ async function handleCloudSignIn() {
     else setAccountError(err.message || 'Could not sign in.');
   } finally {
     setAccountBusy(false);
+  }
+}
+
+function setResetPasswordError(message) {
+  const el = $('#resetPasswordError');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+async function handleForgotPassword() {
+  const email = ($('#accountEmail') ? $('#accountEmail').value : '').trim();
+  if (!email) {
+    setAccountError('Enter your email first.');
+    const input = $('#accountEmail');
+    if (input) input.focus();
+    return;
+  }
+  setAccountError('');
+  const btn = $('#forgotPasswordBtn');
+  if (btn) btn.disabled = true;
+  try {
+    await requestPasswordResetCloud({
+      email,
+      redirectTo: window.location.origin + window.location.pathname
+    });
+    toast('If that email exists, a reset link has been sent.');
+  } catch (err) {
+    setAccountError(err.message || 'Could not send reset link.');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function handleResetPassword() {
+  const token = state.resetToken;
+  if (!token) {
+    setResetPasswordError('Reset link is missing or expired.');
+    return;
+  }
+  const password = $('#resetPasswordInput') ? $('#resetPasswordInput').value : '';
+  const confirm = $('#resetPasswordConfirm') ? $('#resetPasswordConfirm').value : '';
+  if (!password || password.length < 8) {
+    setResetPasswordError('Password must be at least 8 characters.');
+    return;
+  }
+  if (password !== confirm) {
+    setResetPasswordError('Passwords do not match.');
+    return;
+  }
+  setResetPasswordError('');
+  const btn = $('#resetPasswordBtn');
+  if (btn) btn.disabled = true;
+  try {
+    await resetPasswordCloud({ token, newPassword: password });
+    state.resetToken = '';
+    const modal = $('#resetPasswordModal');
+    if (modal) modal.hidden = true;
+    document.body.classList.remove('modal-open');
+    toast('Password reset. You can now sign in.');
+  } catch (err) {
+    setResetPasswordError(err.message || 'Could not reset password.');
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -12559,6 +12626,12 @@ function bindEvents() {
   const signInBtn = $('#accountSignInBtn');
   if (signInBtn) signInBtn.addEventListener('click', handleCloudSignIn);
 
+  const forgotBtn = $('#forgotPasswordBtn');
+  if (forgotBtn) forgotBtn.addEventListener('click', handleForgotPassword);
+
+  const resetPasswordBtn = $('#resetPasswordBtn');
+  if (resetPasswordBtn) resetPasswordBtn.addEventListener('click', handleResetPassword);
+
   const signUpBtn = $('#accountSignUpBtn');
   if (signUpBtn) signUpBtn.addEventListener('click', handleCloudSignUp);
 
@@ -12615,6 +12688,9 @@ function init() {
   // Capture the device-link code before initPush() clears the query string.
   const bootParams = new URLSearchParams(location.search);
   pendingConnectCode = bootParams.get("code") || "";
+  const resetToken = bootParams.get("token") || "";
+  const resetError = bootParams.get("error") || "";
+  if (resetToken) state.resetToken = resetToken;
   const wantsConnect =
     Boolean(pendingConnectCode) ||
     Boolean(bootParams.get("connect")) ||
@@ -12625,6 +12701,22 @@ function init() {
   showPage('dashboard');
   startReminders();
   initPush();
+
+  if (resetError) {
+    toast('Reset link is invalid or expired. Request a new one.');
+  }
+  if (resetToken) {
+    // Remove the token from the address bar once it has been captured.
+    try {
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete('token');
+      cleanUrl.searchParams.delete('error');
+      window.history.replaceState({}, '', cleanUrl.toString());
+    } catch (err) {
+      // ignore
+    }
+    openModal($('#resetPasswordModal'));
+  }
 
   window.__knomadReady = true;
   const bootError = document.getElementById('appBootError');

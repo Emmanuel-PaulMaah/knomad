@@ -5667,6 +5667,7 @@
                 <div class="modal-actions" style="justify-content: flex-start; margin-top: 12px;">
                   <button class="btn primary" id="accountSignInBtn" type="button">Sign in</button>
                   <button class="btn ghost" id="accountSignUpBtn" type="button">Create account</button>
+                  <button class="btn ghost" id="forgotPasswordBtn" type="button">Forgot password?</button>
                 </div>
               </div>
 
@@ -6433,6 +6434,31 @@
       <div class="modal-actions">
         <button type="button" class="btn ghost" id="confirmCancelBtn">Cancel</button>
         <button type="button" class="btn danger" id="confirmAcceptBtn">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal" id="resetPasswordModal" hidden>
+    <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="resetPasswordModalTitle">
+      <button class="modal-x" data-close aria-label="Close">×</button>
+
+      <p class="eyebrow">Cloud sync</p>
+      <h2 id="resetPasswordModalTitle">Reset your password</h2>
+      <p class="modal-sub">Choose a new password for your account.</p>
+
+      <div class="field">
+        <label for="resetPasswordInput">New password</label>
+        <input type="password" id="resetPasswordInput" autocomplete="new-password" placeholder="At least 8 characters">
+      </div>
+      <div class="field">
+        <label for="resetPasswordConfirm">Confirm password</label>
+        <input type="password" id="resetPasswordConfirm" autocomplete="new-password" placeholder="Repeat the new password">
+      </div>
+      <p class="field-help" id="resetPasswordError" hidden></p>
+
+      <div class="modal-actions">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button type="button" class="btn primary" id="resetPasswordBtn">Reset password</button>
       </div>
     </div>
   </div>

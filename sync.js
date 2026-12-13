@@ -347,3 +347,33 @@ export async function removePushDevice(id) {
 export async function sendTestPush() {
   return api("/push/test", { method: "POST" });
 }
+
+// ---------------------------------------------------------------- password reset
+
+function authBaseUrl() {
+  return (cloudConfig.authUrl || "").trim().replace(/\/$/, "");
+}
+
+export async function requestPasswordResetCloud({ email, redirectTo }) {
+  if (!authBaseUrl()) throw new Error("Cloud sync is not configured");
+  const response = await fetch(authBaseUrl() + "/request-password-reset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, redirectTo }),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error((data && (data.message || data.error)) || "Could not send reset link");
+  return data;
+}
+
+export async function resetPasswordCloud({ token, newPassword }) {
+  if (!authBaseUrl()) throw new Error("Cloud sync is not configured");
+  const response = await fetch(authBaseUrl() + "/reset-password", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token, newPassword }),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error((data && (data.message || data.error)) || "Could not reset password");
+  return data;
+}
