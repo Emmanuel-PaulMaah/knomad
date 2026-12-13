@@ -25,15 +25,14 @@ knomadsync Function. It is used by the Phrase Call desktop assistant and by
 the knomad MCP server. It is **enabled by default**; set
 `KNOMAD_INTEGRATIONS_ENABLED=0` to make every integration route return 404.
 
-API base URL: `https://knomad.netlify.app/api/integrations`. Phrase Call and the
-MCP server are configured with the normal app origin
-(`https://knomad.netlify.app`). The Edge Function
-`netlify/edge-functions/integration-proxy.ts` forwards that path to the
-deployed knomadsync Function (a `netlify.toml` redirect cannot target an
-external host). The Function URL also works directly
-(`https://<branch>-knomadsync<function-host-suffix>/api/integrations`), which
-is what the SPA itself uses via `VITE_NEON_SYNC_URL`. If the Neon branch is
-recreated, update `FUNCTION_ORIGIN` in that Edge Function.
+API base URL: the deployed Function URL, i.e.
+`https://<branch>-knomadsync<function-host-suffix>/api/integrations` (the same
+host as `VITE_NEON_SYNC_URL`); this always works. The static site also serves
+it at `https://knomad.netlify.app/api/integrations` through the Edge Function
+`netlify/edge-functions/integration-proxy.ts` — that origin is the stable one
+to ship in a client, because it does not change when the Neon branch is
+recreated (a `netlify.toml` redirect cannot target an external host, hence the
+Edge Function). Update `FUNCTION_ORIGIN` there if the branch host changes.
 
 Add to `.env.local`:
 
