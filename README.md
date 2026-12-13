@@ -22,21 +22,24 @@ It works entirely offline on `localStorage`, and optionally syncs your profile, 
 
 A small read-mostly integration API lives under `/api/integrations` on the
 knomadsync Function. It is used by the Phrase Call desktop assistant and by
-the knomad MCP server, and it is behind the `KNOMAD_INTEGRATIONS_ENABLED`
-flag — when the flag is not `"1"`, every integration route returns 404.
+the knomad MCP server. It is **enabled by default**; set
+`KNOMAD_INTEGRATIONS_ENABLED=0` to make every integration route return 404.
 
-API base URL: `https://knomad.netlify.app/api/integrations`. `netlify.toml`
-proxies that path to the deployed knomadsync Function, so Phrase Call and the
-MCP server can be configured with the normal app origin
-(`https://knomad.netlify.app`). The Function URL also works directly
+API base URL: `https://knomad.netlify.app/api/integrations`. Phrase Call and the
+MCP server are configured with the normal app origin
+(`https://knomad.netlify.app`). The Edge Function
+`netlify/edge-functions/integration-proxy.ts` forwards that path to the
+deployed knomadsync Function (a `netlify.toml` redirect cannot target an
+external host). The Function URL also works directly
 (`https://<branch>-knomadsync<function-host-suffix>/api/integrations`), which
 is what the SPA itself uses via `VITE_NEON_SYNC_URL`. If the Neon branch is
-recreated, update the redirect target in `netlify.toml`.
+recreated, update `FUNCTION_ORIGIN` in that Edge Function.
 
 Add to `.env.local`:
 
 ```
-KNOMAD_INTEGRATIONS_ENABLED=1
+# enabled by default; set to 0 only to disable the API
+# KNOMAD_INTEGRATIONS_ENABLED=0
 KNOMAD_APP_URL=https://knomad.netlify.app
 ```
 
@@ -86,12 +89,13 @@ table, or auth flow was modified.
 
 The Function's env is declared in `neon.ts` (Neon only injects declared
 variables), so `KNOMAD_INTEGRATIONS_ENABLED` and `KNOMAD_APP_URL` must also be
-present there — they are declared with safe defaults (`"0"` and
-`http://localhost:8000`). Deploy the browser bundle too: the device link opens
+present there — they are declared with defaults of `"1"` (enabled) and
+`http://localhost:8000`; set `KNOMAD_INTEGRATIONS_ENABLED=0` to disable.
+Deploy the browser bundle too: the device link opens
 `KNOMAD_APP_URL/connect`, and an older bundle has no `/connect` page.
 
-Run against a real signed-in user with `KNOMAD_INTEGRATIONS_ENABLED=1`
-(two accounts prove isolation):
+Run against a real signed-in user (the API is enabled by default; two accounts
+prove isolation):
 
 ```
 curl -s -X POST $BASE/api/integrations/device/start \
