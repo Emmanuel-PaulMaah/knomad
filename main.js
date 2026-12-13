@@ -835,6 +835,8 @@ async function handleCloudSignIn() {
       ? { user: data.user, session: data.session }
       : await getCloudSession();
     if (!session || !session.user) throw new Error('Sign-in did not return a session.');
+    state.cloud.user = session.user;
+    resumePendingConnect();
     await startCloudSync(session);
     renderSettings();
     toast('Signed in — syncing this device');
@@ -869,6 +871,8 @@ async function handleCloudSignUp() {
       ? { user: data.user, session: data.session }
       : await getCloudSession();
     if (session && session.user) {
+      state.cloud.user = session.user;
+      resumePendingConnect();
       await startCloudSync(session);
       toast('Account created — syncing this device');
     } else {
@@ -1425,7 +1429,9 @@ function showPage(page) {
   if (target !== 'profile' && profileEditing) cancelProfileEdit({ silent: true });
 
   $$('.page').forEach((section) => {
-    section.classList.toggle('active', section.id === target + 'Page');
+    // Section ids are camelCase (connectSuccessPage), page names are not.
+    const sectionId = target === 'connect-success' ? 'connectSuccessPage' : target + 'Page';
+    section.classList.toggle('active', section.id === sectionId);
   });
   $$('.rail-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.page === target);
@@ -7815,6 +7821,7 @@ function renderConnectPage() {
         method: "POST",
         body: { userCode: code },
       });
+      pendingConnectCode = "";
       history.replaceState(null, "", document.location.pathname);
       showPage("connect-success");
     } catch (err) {
@@ -7833,6 +7840,7 @@ function renderConnectPage() {
     } catch (err) {
       // ignore: the denial is recorded server-side either way
     }
+    pendingConnectCode = "";
     history.replaceState(null, "", document.location.pathname + "?denied=1");
     showPage("connect-success");
   };
@@ -7858,6 +7866,17 @@ function renderConnectSuccessPage() {
       ? "You denied Phrase Call access to your knomad data. You can start linking again from Phrase Call anytime."
       : "Phrase Call can now read your knomad jobs, resume, and interview prep. You can close this page and return to Phrase Call.";
   }
+}
+
+/**
+ * A user who lands on /connect while signed out has to sign in first. Keep the
+ * pending code in memory and come back to the approval card as soon as the
+ * session exists, instead of stranding them on Settings.
+ */
+function resumePendingConnect() {
+  if (!pendingConnectCode || !state.cloud.user) return false;
+  showPage("connect");
+  return true;
 }
 
 async function loadConnectedApps() {

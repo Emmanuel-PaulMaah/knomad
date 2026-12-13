@@ -25,11 +25,13 @@ knomadsync Function. It is used by the Phrase Call desktop assistant and by
 the knomad MCP server, and it is behind the `KNOMAD_INTEGRATIONS_ENABLED`
 flag — when the flag is not `"1"`, every integration route returns 404.
 
-API base URL: the deployed Function URL, i.e.
-`https://<branch>-knomadsync<function-host-suffix>/api/integrations` (the same
-host as `VITE_NEON_SYNC_URL`). Point Phrase Call and the MCP server there. The
-Netlify site (`https://knomad.netlify.app`) only serves the static app and the
-`/connect` page; it does not proxy the API.
+API base URL: `https://knomad.netlify.app/api/integrations`. `netlify.toml`
+proxies that path to the deployed knomadsync Function, so Phrase Call and the
+MCP server can be configured with the normal app origin
+(`https://knomad.netlify.app`). The Function URL also works directly
+(`https://<branch>-knomadsync<function-host-suffix>/api/integrations`), which
+is what the SPA itself uses via `VITE_NEON_SYNC_URL`. If the Neon branch is
+recreated, update the redirect target in `netlify.toml`.
 
 Add to `.env.local`:
 

@@ -3567,6 +3567,18 @@ function makeUserCode(): string {
   return code.slice(0, 4) + "-" + code.slice(4);
 }
 
+/**
+ * Accept the code as a human types it: any case, spaces instead of the dash, or
+ * no dash at all ("abcd-efgh", "ABCD EFGH", "abcdefgh" all match "ABCD-EFGH").
+ */
+function normalizeUserCode(value: unknown): string {
+  const compact = String(typeof value === "string" ? value : "")
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+  if (compact.length !== 8) return "";
+  return compact.slice(0, 4) + "-" + compact.slice(4);
+}
+
 // Token audit: token id and status only. Never the raw token, never resume
 // text, never job descriptions.
 function logIntegrationToken(tokenId: string | null, status: string): void {
@@ -3586,7 +3598,7 @@ function integrationErrorCode(status: number): string {
  * Wraps an integration route handler so every error comes back as
  * { error: { code, message } }.
  */
-async function integrationRoute(c: any, handler: () => Promise<unknown>): Promise<unknown> {
+async function integrationRoute(c: any, handler: () => Promise<unknown>): Promise<any> {
   try {
     return await handler();
   } catch (err) {
@@ -3663,6 +3675,21 @@ async function verifyIntegrationToken(c: any, authorization: string | undefined)
     userId: record.user_id,
     scopes,
   };
+}
+
+/**
+ * Data routes are separated by scope so a token that was only granted
+ * context:read cannot enumerate every job or download a resume. The client
+ * row may narrow a token's scopes; if the intersection is empty the token
+ * still authenticates but can do nothing useful.
+ */
+function requireIntegrationScope(auth: IntegrationAuth, scope: string): void {
+  if (!auth.scopes.includes(scope)) {
+    throw new HttpError(
+      403,
+      `This connection was not granted ${scope}. Reconnect it from Phrase Call to approve the new scope.`,
+    );
+  }
 }
 
 // ---------------------------------------------------------------- jobs (mapped from knomad_docs)
@@ -4065,6 +4092,7 @@ app.get(`${INTEGRATION_PATH}/me`, (c) =>
 app.get(`${INTEGRATION_PATH}/jobs`, (c) =>
   integrationRoute(c, async () => {
     const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    requireIntegrationScope(auth, "jobs:read");
     rateLimit(`token:${auth.tokenId}`, 60, 60_000);
     const status = c.req.query("status") || null;
     const q = c.req.query("q") || null;
@@ -4097,6 +4125,7 @@ app.get(`${INTEGRATION_PATH}/jobs`, (c) =>
 app.get(`${INTEGRATION_PATH}/jobs/:id`, (c) =>
   integrationRoute(c, async () => {
     const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    requireIntegrationScope(auth, "jobs:read");
     rateLimit(`token:${auth.tokenId}`, 60, 60_000);
     const row = await findJob(auth.userId, c.req.param("id"));
     if (!row) throw new HttpError(404, "Job not found");
@@ -4107,6 +4136,7 @@ app.get(`${INTEGRATION_PATH}/jobs/:id`, (c) =>
 app.get(`${INTEGRATION_PATH}/resumes`, (c) =>
   integrationRoute(c, async () => {
     const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    requireIntegrationScope(auth, "resumes:read");
     rateLimit(`token:${auth.tokenId}`, 60, 60_000);
     return c.json({ resumes: await listResumes(auth.userId) });
   }),
@@ -4115,6 +4145,7 @@ app.get(`${INTEGRATION_PATH}/resumes`, (c) =>
 app.get(`${INTEGRATION_PATH}/resumes/:id`, (c) =>
   integrationRoute(c, async () => {
     const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    requireIntegrationScope(auth, "resumes:read");
     rateLimit(`token:${auth.tokenId}`, 60, 60_000);
     const resume = await getResume(auth.userId, c.req.param("id"));
     if (!resume) throw new HttpError(404, "Resume not found");
@@ -4125,6 +4156,7 @@ app.get(`${INTEGRATION_PATH}/resumes/:id`, (c) =>
 app.get(`${INTEGRATION_PATH}/context`, (c) =>
   integrationRoute(c, async () => {
     const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    requireIntegrationScope(auth, "context:read");
     rateLimit(`token:${auth.tokenId}`, 60, 60_000);
     const jobId = c.req.query("jobId") || null;
     let jobRow: any = null;
@@ -4158,6 +4190,7 @@ app.get(`${INTEGRATION_PATH}/context`, (c) =>
 app.put(`${INTEGRATION_PATH}/active-job`, (c) =>
   integrationRoute(c, async () => {
     const auth = await verifyIntegrationToken(c, c.req.header("authorization"));
+    requireIntegrationScope(auth, "context:write");
     rateLimit(`token:${auth.tokenId}`, 60, 60_000);
     const body = (await c.req.json().catch(() => ({}))) as { jobId?: unknown };
     const jobId = cleanText(body.jobId, 200);
@@ -4235,6 +4268,15 @@ app.post(`${INTEGRATION_PATH}/device/start`, (c) =>
     if (!client.rowCount) throw new HttpError(400, "Unknown client");
     rateLimit(`ip:${integrationClientIp(c)}`, 10, 60_000);
 
+    // Device codes are short-lived; drop old rows instead of letting the table
+    // grow with every abandoned Connect click.
+    await pool
+      .query(
+        `delete from public.integration_device_codes
+          where expires_at < now() - interval '1 day' and status <> 'approved'`,
+      )
+      .catch(() => {});
+
     let deviceCode: string;
     let userCode: string;
     let attempts = 0;
@@ -4311,41 +4353,71 @@ app.post(`${INTEGRATION_PATH}/device/poll`, (c) =>
       return c.json({ status: "consumed" });
     }
     if (record.status === "approved" && record.user_id) {
-      const client = await pool.query(`select scopes from public.integration_clients where id = $1`, [
-        record.client_id,
-      ]);
-      const scopes: string[] = Array.isArray(client.rows[0]?.scopes) ? client.rows[0].scopes : [];
-      const tokenId = randomUUID();
-      const token = TOKEN_PREFIX + integrationRandomBase64url(TOKEN_BYTES);
-      const tokenHash = integrationSha256(token);
-      const account = await pool.query(
-        `select id::text as id, name, email from neon_auth.user where id::text = $1`,
-        [record.user_id],
-      );
-      const user = account.rows[0] || {};
+      // Claim the code and mint the token in one transaction. The conditional
+      // update is the lock: two polls racing each other can only claim once, so
+      // a device never ends up with two live tokens.
+      const client = await pool.connect();
+      let minted: { tokenId: string; token: string; scopes: string[]; user: { id: string; name: string; email: string } } | null = null;
       try {
-        await pool.query("begin");
-        await pool.query(
+        await client.query("begin");
+        const claimed = await client.query(
+          `update public.integration_device_codes
+              set status = 'consumed'
+            where device_code_hash = $1 and status = 'approved'
+            returning client_id, user_id, device_name`,
+          [deviceCodeHash],
+        );
+        if (!claimed.rowCount) {
+          await client.query("rollback");
+          console.log(`knomad integration device code status=consumed`);
+          return c.json({ status: "consumed" });
+        }
+        const claim = claimed.rows[0] as {
+          client_id: string;
+          user_id: string;
+          device_name: string | null;
+        };
+        const clientRow = await client.query(
+          `select scopes from public.integration_clients where id = $1`,
+          [claim.client_id],
+        );
+        const scopes: string[] = Array.isArray(clientRow.rows[0]?.scopes)
+          ? clientRow.rows[0].scopes
+          : [];
+        const tokenId = randomUUID();
+        const token = TOKEN_PREFIX + integrationRandomBase64url(TOKEN_BYTES);
+        const tokenHash = integrationSha256(token);
+        await client.query(
           `insert into public.integration_tokens
              (id, token_hash, token_last4, client_id, user_id, device_name, scopes, created_at)
            values ($1, $2, $3, $4, $5, $6, $7, now())`,
-          [tokenId, tokenHash, token.slice(-4), record.client_id, record.user_id, record.device_name, scopes],
+          [tokenId, tokenHash, token.slice(-4), claim.client_id, claim.user_id, claim.device_name, scopes],
         );
-        await pool.query(
-          `update public.integration_device_codes set status = 'consumed' where device_code_hash = $1`,
-          [deviceCodeHash],
+        const account = await client.query(
+          `select id::text as id, name, email from neon_auth.user where id::text = $1`,
+          [claim.user_id],
         );
-        await pool.query("commit");
+        const user = account.rows[0] || {};
+        await client.query("commit");
+        minted = {
+          tokenId,
+          token,
+          scopes,
+          user: { id: claim.user_id, name: user.name || "", email: user.email || "" },
+        };
       } catch (err) {
-        await pool.query("rollback").catch(() => {});
+        await client.query("rollback").catch(() => {});
         throw err;
+      } finally {
+        client.release();
       }
-      logIntegrationToken(tokenId, "ok");
+      if (!minted) throw new HttpError(500, "Could not finish the connection");
+      logIntegrationToken(minted.tokenId, "ok");
       return c.json({
         status: "approved",
-        token,
-        user: { id: record.user_id, name: user.name || "", email: user.email || "" },
-        scopes,
+        token: minted.token,
+        user: minted.user,
+        scopes: minted.scopes,
       });
     }
     console.log(`knomad integration device code status=${record.status}`);
@@ -4358,8 +4430,8 @@ app.post(`${INTEGRATION_PATH}/device/approve`, (c) =>
     const userId = await requireUser(c.req.header("authorization"));
     rateLimit(`ip:${integrationClientIp(c)}`, 10, 60_000);
     const body = (await c.req.json().catch(() => ({}))) as { userCode?: unknown };
-    const userCode = cleanText(body.userCode, 16);
-    if (!userCode) throw new HttpError(400, "userCode is required");
+    const userCode = normalizeUserCode(body.userCode);
+    if (!userCode) throw new HttpError(400, "Enter the code shown in Phrase Call, like ABCD-EFGH");
     const now = new Date();
     const result = await pool.query(
       `update public.integration_device_codes
@@ -4368,7 +4440,9 @@ app.post(`${INTEGRATION_PATH}/device/approve`, (c) =>
        returning device_code_hash`,
       [userCode, userId, now],
     );
-    if (!result.rowCount) throw new HttpError(404, "That code is unknown or expired");
+    if (!result.rowCount) {
+      throw new HttpError(404, "That code is unknown, already used, or expired. Start the connection again in Phrase Call.");
+    }
     console.log(`knomad integration device code status=approved`);
     return c.json({ status: "approved" });
   }),
@@ -4379,8 +4453,8 @@ app.post(`${INTEGRATION_PATH}/device/deny`, (c) =>
     const userId = await requireUser(c.req.header("authorization"));
     rateLimit(`ip:${integrationClientIp(c)}`, 10, 60_000);
     const body = (await c.req.json().catch(() => ({}))) as { userCode?: unknown };
-    const userCode = cleanText(body.userCode, 16);
-    if (!userCode) throw new HttpError(400, "userCode is required");
+    const userCode = normalizeUserCode(body.userCode);
+    if (!userCode) throw new HttpError(400, "Enter the code shown in Phrase Call, like ABCD-EFGH");
     const now = new Date();
     const result = await pool.query(
       `update public.integration_device_codes
@@ -4389,7 +4463,9 @@ app.post(`${INTEGRATION_PATH}/device/deny`, (c) =>
        returning device_code_hash`,
       [userCode, now],
     );
-    if (!result.rowCount) throw new HttpError(404, "That code is unknown or expired");
+    if (!result.rowCount) {
+      throw new HttpError(404, "That code is unknown, already used, or expired.");
+    }
     console.log(`knomad integration device code status=denied`);
     return c.json({ status: "denied" });
   }),
