@@ -140,7 +140,7 @@ Sync rules:
 - **Tailored resume document** — every generated resume is rendered as a styled document, with copy, print, PDF, and Word (`.doc`) download actions. A matching cover letter is generated with the tailoring and can be edited inline (it saves as you type), with **Generate cover letter** / **Regenerate**, copy, PDF, and Word download actions on the same tab.
 - **Interview practice** — a step-by-step sequence: read a likely question, write your answer, move at your own pace, then get a local writing signal (length, structure, keywords, fillers) and per-question feedback. It does not verify your facts.
 - **Calendar** — month view of every interview, reminder, to-do due date, project target, and CRM follow-up, with a source filter, a day list, and the next 30 days at a glance. Calendar and application-event rows have an **Add to Google Calendar** link that opens a prefilled Google event, plus an **ICS** download; the calendar header exports the whole current view as a `.ics` file so reminders still work with the tab closed.
-- **Settings** — optional cloud sign-in and sync, a Google Gemini API key, browser notifications, a JSON backup export, or erase local and cloud data.
+- **Settings** — optional cloud sign-in and sync (with a **Forgot password?** link that emails a reset link back to the sign-in page), a Google Gemini API key, browser notifications, a JSON backup export, or erase local and cloud data.
 
 ## Job search
 

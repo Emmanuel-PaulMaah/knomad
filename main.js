@@ -816,7 +816,7 @@ function setAccountError(message) {
 }
 
 function setAccountBusy(busy) {
-  ['#accountSignInBtn', '#accountSignUpBtn', '#accountSyncBtn', '#accountSignOutBtn'].forEach((selector) => {
+  ['#accountSignInBtn', '#accountSignUpBtn', '#accountSyncBtn', '#accountSignOutBtn', '#forgotPasswordBtn'].forEach((selector) => {
     const button = $(selector);
     if (button) button.disabled = busy;
   });
@@ -905,6 +905,8 @@ async function handleResetPassword() {
   try {
     await resetPasswordCloud({ token, newPassword: password });
     state.resetToken = '';
+    if ($('#resetPasswordInput')) $('#resetPasswordInput').value = '';
+    if ($('#resetPasswordConfirm')) $('#resetPasswordConfirm').value = '';
     const modal = $('#resetPasswordModal');
     if (modal) modal.hidden = true;
     document.body.classList.remove('modal-open');
@@ -4054,7 +4056,7 @@ function openModal(modal) {
   lastFocused = document.activeElement;
   modal.hidden = false;
   document.body.classList.add('modal-open');
-  const focusable = modal.querySelector('input, textarea, select, button');
+  const focusable = modal.querySelector('input, textarea, select') || modal.querySelector('button');
   if (focusable) setTimeout(() => focusable.focus(), 60);
 }
 
@@ -12631,6 +12633,15 @@ function bindEvents() {
 
   const resetPasswordBtn = $('#resetPasswordBtn');
   if (resetPasswordBtn) resetPasswordBtn.addEventListener('click', handleResetPassword);
+
+  ['#resetPasswordInput', '#resetPasswordConfirm'].forEach((selector) => {
+    const input = $(selector);
+    if (input) {
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') handleResetPassword();
+      });
+    }
+  });
 
   const signUpBtn = $('#accountSignUpBtn');
   if (signUpBtn) signUpBtn.addEventListener('click', handleCloudSignUp);
